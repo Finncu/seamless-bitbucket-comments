@@ -7,7 +7,7 @@ import kotlin.test.assertEquals
 /**
  * Unit tests for [AnchorMapper.toAnchorPayload].
  *
- * Covers all six combinations of [EditorSide] × [DiffChangeType] to ensure the
+ * Covers all six combinations of [EditorSide] Ã— [DiffChangeType] to ensure the
  * mapping to Bitbucket API string literals (`fileType`, `lineType`) is correct.
  */
 class AnchorMapperTest {

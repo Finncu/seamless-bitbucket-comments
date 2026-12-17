@@ -35,7 +35,13 @@ class BitbucketSettingsState : PersistentStateComponent<BitbucketSettingsState> 
     var projectKey: String = ""
     var repoSlug: String = ""
     var userSlug: String = ""
+    /** Login name of the authenticated user (may differ from [userSlug]). */
+    var userName: String = ""
     var warmupCommitLimit: Int = 50
+    /** On project open, check my recently pushed commits for new comments by others. */
+    var checkNewCommentsOnStartup: Boolean = true
+    /** How many of my most recent pushed commits are checked. */
+    var recentCommitsToCheck: Int = 20
 
     /**
      * Returns this instance as its own state snapshot.

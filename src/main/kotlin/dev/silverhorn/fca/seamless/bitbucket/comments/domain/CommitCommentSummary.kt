@@ -13,7 +13,9 @@ package dev.silverhorn.fca.seamless.bitbucket.comments.domain
 data class CommitCommentSummary(
     val commitHash: String,
     val totalCount: Int,
-    val mentionCount: Int
+    val mentionCount: Int,
+    /** False when the commit was too large to count (too many changed files) — nothing is shown then. */
+    val complete: Boolean = true
 ) {
     /** True when any comment mentions the current user. */
     val hasMentions: Boolean get() = mentionCount > 0

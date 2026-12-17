@@ -6,140 +6,216 @@ import com.intellij.credentialStore.generateServiceName
 import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.options.SearchableConfigurable
-import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.project.ProjectManager
+import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.progress.Task
+import com.intellij.openapi.util.text.StringUtil
+import com.intellij.ui.JBIntSpinner
+import dev.silverhorn.fca.seamless.bitbucket.comments.platform.ConnectionTester
+import java.awt.FlowLayout
+import javax.swing.JButton
+import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPasswordField
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.FormBuilder
+import com.intellij.util.ui.UIUtil
 import dev.silverhorn.fca.seamless.bitbucket.comments.PluginMetadata
-import dev.silverhorn.fca.seamless.bitbucket.comments.api.client.BitbucketRestClient
+import dev.silverhorn.fca.seamless.bitbucket.comments.platform.BitbucketRepoContext
+import dev.silverhorn.fca.seamless.bitbucket.comments.platform.BitbucketRepoContextResolver
+import dev.silverhorn.fca.seamless.bitbucket.comments.platform.CommitCommentService
 import javax.swing.JComponent
 import javax.swing.JPanel
 
 /**
- * Settings panel registered under **Settings ? Tools ? Seamless Bitbucket Comments**.
+ * Settings panel registered under **Settings → Tools → Seamless Bitbucket Comments**.
  *
- * Stores non-sensitive fields (server URL, project key, repo slug) via
- * [BitbucketSettingsState] and persists the Personal Access Token exclusively
- * through the OS credential store via [PasswordSafe] ? never in plain text.
+ * Server URL, project key and repo slug are normally derived from the Git remotes
+ * (`.git/config`); the fields here are only an override (server URL) or a fallback
+ * (project key / repo slug) for workspaces without a parsable Bitbucket remote.
  *
- * Token reads from [PasswordSafe] must NOT happen on the EDT; the [apply] method
- * therefore delegates the credential-save operation to a background thread.
+ * The Personal Access Token is stored exclusively in the OS credential store via
+ * [PasswordSafe], keyed by **host** so that SSH remotes (`ssh://git@host:7999/...`)
+ * and the HTTP API (`https://host/...`) share the same token.
  */
 class BitbucketConfigurable : SearchableConfigurable {
 
-    // ?? UI fields ??????????????????????????????????????????????????????????
-
-    private val serverUrlField = JBTextField()
-    private val projectKeyField = JBTextField()
-    private val repoSlugField = JBTextField()
+    private val serverUrlField = JBTextField().apply {
+        emptyText.text = "Derived from git remote (e.g. https://bitbucket.company.com)"
+    }
+    private val projectKeyField = JBTextField().apply { emptyText.text = "Derived from git remote" }
+    private val repoSlugField = JBTextField().apply { emptyText.text = "Derived from git remote" }
     private val tokenField = JBPasswordField()
+    private val checkOnStartupBox = JBCheckBox("On project open, check my last pushed commits for new comments")
+    private val commitsToCheckSpinner = JBIntSpinner(20, 1, 200)
+    private val testButton = JButton("Test Connection")
+    private val testResultLabel = JBLabel().apply { setCopyable(true) }
+    private val detectedLabel = JBLabel().apply { foreground = UIUtil.getContextHelpForeground() }
 
     private var panel: JPanel? = null
 
-    // ?? SearchableConfigurable ?????????????????????????????????????????????
-
-    /** Stable identifier for deep-linking from the settings search. */
     override fun getId(): String = PluginMetadata.SETTINGS_CONFIGURABLE_ID
 
-    /** Display name shown in the settings tree and search results. */
     override fun getDisplayName(): String = "Seamless Bitbucket Comments"
 
-    /**
-     * Constructs and returns the settings panel.
-     * Called by the framework on the EDT when the user opens the settings page.
-     */
     override fun createComponent(): JComponent {
+        testButton.addActionListener { testConnection() }
         panel = FormBuilder.createFormBuilder()
-            .addLabeledComponent(JBLabel("Server URL:"), serverUrlField, true)
-            .addLabeledComponent(JBLabel("Project key:"), projectKeyField, true)
-            .addLabeledComponent(JBLabel("Repository slug:"), repoSlugField, true)
+            .addLabeledComponent(JBLabel("Detected from git:"), detectedLabel, true)
+            .addSeparator()
+            .addLabeledComponent(JBLabel("Server URL (override):"), serverUrlField, true)
+            .addComponentToRightColumn(hint("Only needed if the HTTP URL differs from https://<ssh-host> (other port, context path, host)."))
+            .addLabeledComponent(JBLabel("Project key (fallback):"), projectKeyField, true)
+            .addLabeledComponent(JBLabel("Repository slug (fallback):"), repoSlugField, true)
+            .addComponentToRightColumn(hint("Used only when no Bitbucket remote is found in the git config."))
+            .addSeparator()
             .addLabeledComponent(JBLabel("Personal Access Token:"), tokenField, true)
+            .addComponentToRightColumn(hint("Stored in the OS credential store per host. Leave empty to keep the current token."))
+            .addComponentToRightColumn(JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply { add(testButton) })
+            .addComponentToRightColumn(testResultLabel)
+            .addSeparator()
+            .addComponent(checkOnStartupBox)
+            .addLabeledComponent(JBLabel("Commits to check:"), commitsToCheckSpinner, true)
+            .addComponentToRightColumn(hint("Bitbucket has no API for new comments, so each commit is queried (1 request + 1 per changed file)."))
             .addComponentFillVertically(JPanel(), 0)
             .panel
         reset()
         return panel!!
     }
 
-    /**
-     * Checks whether the UI values differ from the currently persisted state.
-     * The framework calls this to decide whether to enable the [apply] button.
-     */
-    override fun isModified(): Boolean {
-        val state = BitbucketSettingsState.instance
-        return serverUrlField.text != state.serverUrl
-            || projectKeyField.text != state.projectKey
-            || repoSlugField.text != state.repoSlug
-            || tokenField.password.isNotEmpty()
+    private fun hint(text: String) = JBLabel(text).apply {
+        foreground = UIUtil.getContextHelpForeground()
+        font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
     }
 
-    /**
-     * Persists changes when the user clicks **Apply** or **OK**.
-     *
-     * Non-sensitive fields are written to [BitbucketSettingsState].
-     * The token is stored in the OS credential store via [PasswordSafe] on a
-     * background thread to avoid blocking the EDT.
-     */
+    private fun testConnection() {
+        val project = ProjectManager.getInstance().openProjects.firstOrNull {
+            !it.isDisposed && !it.isDefault && CommitCommentService.getInstance(it).resolveContext() != null
+        }
+        if (project == null) {
+            testResultLabel.text = "<html><font color='#E55B5B'>✘</font> Open a project with a Bitbucket remote to test the connection.</html>"
+            return
+        }
+        val typedToken = String(tokenField.password).takeIf { it.isNotBlank() }
+        testButton.isEnabled = false
+        testResultLabel.text = "Testing…"
+        object : Task.Modal(project, "Testing Bitbucket connection", true) {
+            private var report: ConnectionTester.Report? = null
+            override fun run(indicator: ProgressIndicator) {
+                report = ConnectionTester(project).run(indicator, typedToken)
+            }
+            override fun onSuccess() {
+                testResultLabel.text = report?.toHtml() ?: ""
+            }
+            override fun onCancel() {
+                testResultLabel.text = "Cancelled."
+            }
+            override fun onThrowable(error: Throwable) {
+                testResultLabel.text = "<html><font color='#E55B5B'>✘</font> ${StringUtil.escapeXmlEntities(error.message ?: error.javaClass.simpleName)}</html>"
+            }
+            override fun onFinished() {
+                testButton.isEnabled = true
+            }
+        }.queue()
+    }
+
+    override fun isModified(): Boolean {
+        val state = BitbucketSettingsState.instance
+        return serverUrlField.text.trim().trimEnd('/') != state.serverUrl
+            || projectKeyField.text.trim() != state.projectKey
+            || repoSlugField.text.trim() != state.repoSlug
+            || tokenField.password.isNotEmpty()
+            || checkOnStartupBox.isSelected != state.checkNewCommentsOnStartup
+            || commitsToCheckSpinner.number != state.recentCommitsToCheck
+    }
+
     override fun apply() {
         val state = BitbucketSettingsState.instance
-        state.serverUrl = serverUrlField.text.trimEnd('/')
+        state.serverUrl = serverUrlField.text.trim().trimEnd('/')
         state.projectKey = projectKeyField.text.trim()
         state.repoSlug = repoSlugField.text.trim()
+        state.checkNewCommentsOnStartup = checkOnStartupBox.isSelected
+        state.recentCommitsToCheck = commitsToCheckSpinner.number
 
         val tokenChars = tokenField.password
         if (tokenChars.isNotEmpty()) {
             val token = String(tokenChars)
-            val attrs = credentialAttributes(state.serverUrl)
-            ApplicationManager.getApplication().executeOnPooledThread {
-                PasswordSafe.instance.set(attrs, Credentials(state.userSlug, token))
+            // Store under every host we know about: the override URL and all detected remotes.
+            val hosts = buildSet {
+                if (state.serverUrl.isNotBlank()) add(BitbucketRepoContextResolver.hostOf(state.serverUrl))
+                detectContexts().forEach { add(it.host) }
+                if (isEmpty()) add(DEFAULT_HOST_KEY)
             }
-            tokenChars.fill('\u0000') // wipe from memory
+            ApplicationManager.getApplication().executeOnPooledThread {
+                hosts.forEach { host -> PasswordSafe.instance.set(credentialAttributes(host), Credentials(state.userSlug, token)) }
+                // New token may belong to another user -> re-resolve who we are.
+                ProjectManager.getInstance().openProjects.filterNot { it.isDisposed || it.isDefault }.forEach {
+                    CommitCommentService.getInstance(it).ensureCurrentUser(force = true)
+                }
+            }
+            tokenChars.fill('\u0000')
+            tokenField.text = ""
         }
+        updateDetectedLabel()
     }
 
-    /**
-     * Resets the UI to reflect the currently persisted state.
-     * Called when the user clicks **Reset** or when the dialog is opened.
-     * The token field is intentionally left empty for security reasons.
-     */
     override fun reset() {
         val state = BitbucketSettingsState.instance
         serverUrlField.text = state.serverUrl
         projectKeyField.text = state.projectKey
         repoSlugField.text = state.repoSlug
-        tokenField.text = "" // never pre-fill the token field
+        checkOnStartupBox.isSelected = state.checkNewCommentsOnStartup
+        commitsToCheckSpinner.number = state.recentCommitsToCheck
+        tokenField.text = ""
+        updateDetectedLabel()
     }
 
     override fun disposeUIResources() {
         panel = null
     }
 
-    // ?? Helpers ???????????????????????????????????????????????????????????
+    private fun updateDetectedLabel() {
+        val contexts = detectContexts()
+        detectedLabel.text = if (contexts.isEmpty()) {
+            "No Bitbucket remote found in the open projects"
+        } else {
+            contexts.joinToString(prefix = "<html>", postfix = "</html>", separator = "<br>") {
+                "${it.serverUrl} &nbsp;·&nbsp; <b>${it.projectKey}</b> / <b>${it.repoSlug}</b>"
+            }
+        }
+    }
+
+    /** Contexts resolved from the Git remotes of all open projects (respecting the override URL). */
+    private fun detectContexts(): List<BitbucketRepoContext> {
+        val state = BitbucketSettingsState.instance
+        return ProjectManager.getInstance().openProjects
+            .filterNot { it.isDisposed || it.isDefault }
+            .mapNotNull { runCatching { BitbucketRepoContextResolver.resolve(it, state) }.getOrNull() }
+            .distinct()
+    }
 
     companion object {
-        /**
-         * Builds a [CredentialAttributes] key that is unique per plugin and server URL.
-         * Using both prevents collision when the user connects to multiple Bitbucket instances.
-         *
-         * @param serverUrl base URL of the Bitbucket Server
-         * @return attributes suitable for [PasswordSafe.get] / [PasswordSafe.set]
-         */
-        fun credentialAttributes(serverUrl: String): CredentialAttributes =
-            CredentialAttributes(generateServiceName(PluginMetadata.PLUGIN_ID, serverUrl))
+        /** Key used when a token is saved before any host is known. */
+        private const val DEFAULT_HOST_KEY = "default"
+
+        /** Credential key per plugin and host (not full URL), so SSH- and HTTP-derived contexts match. */
+        fun credentialAttributes(host: String): CredentialAttributes =
+            CredentialAttributes(generateServiceName(PluginMetadata.PLUGIN_ID, host.lowercase()))
 
         /**
-         * Retrieves the stored token for [serverUrl] synchronously.
+         * Retrieves the stored token for the host of [serverUrl].
+         * Falls back to the legacy full-URL key and the [DEFAULT_HOST_KEY].
          *
-         * **Must be called from a background thread.** Calling this on the EDT will
-         * result in an `IllegalStateException` from IntelliJ's slow-operation guard.
-         *
-         * @param serverUrl base URL of the Bitbucket Server
-         * @return the stored token, or null if none has been saved yet
+         * **Must be called from a background thread.**
          */
         fun loadToken(serverUrl: String): String? {
-            val attrs = credentialAttributes(serverUrl)
-            return PasswordSafe.instance.get(attrs)?.getPasswordAsString()
+            val safe = PasswordSafe.instance
+            val host = BitbucketRepoContextResolver.hostOf(serverUrl)
+            return sequenceOf(
+                credentialAttributes(host),
+                CredentialAttributes(generateServiceName(PluginMetadata.PLUGIN_ID, serverUrl)), // legacy (<= 0.1)
+                credentialAttributes(DEFAULT_HOST_KEY)
+            ).firstNotNullOfOrNull { safe.get(it)?.getPasswordAsString()?.takeIf(String::isNotBlank) }
         }
     }
 }
-

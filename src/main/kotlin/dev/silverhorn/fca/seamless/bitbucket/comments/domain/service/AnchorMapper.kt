@@ -43,7 +43,11 @@ object AnchorMapper {
         },
         parentId = dto.parent?.id,
         children = dto.comments.map { child -> toDomain(child, userSlug) },
-        containsMention = MentionParser.containsMention(dto.text, userSlug)
+        containsMention = MentionParser.containsMention(dto.text, userSlug),
+        updatedDate = dto.updatedDate,
+        authorLogin = dto.author.name,
+        canEdit = dto.permittedOperations?.editable,
+        canDelete = dto.permittedOperations?.deletable
     )
 
     // ?? UI ? API Payload ??????????????????????????????????????????????????
@@ -75,7 +79,7 @@ object AnchorMapper {
         lineNumber: Int,
         filePath: String,
         srcFilePath: String? = null,
-        fromHash: String,
+        fromHash: String?,
         toHash: String
     ): AnchorPayload = AnchorPayload(
         path = filePath,
@@ -84,7 +88,7 @@ object AnchorMapper {
         lineType = diffChange.toApiString(),
         fileType = editorSide.toApiString(),
         diffType = "COMMIT",
-        fromHash = fromHash,
+        fromHash = fromHash?.takeIf { it.isNotBlank() },
         toHash = toHash
     )
 

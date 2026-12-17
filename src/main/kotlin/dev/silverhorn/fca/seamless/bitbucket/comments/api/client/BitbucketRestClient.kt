@@ -2,6 +2,7 @@ package dev.silverhorn.fca.seamless.bitbucket.comments.api.client
 
 import com.fasterxml.jackson.core.type.TypeReference
 import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import dev.silverhorn.fca.seamless.bitbucket.comments.api.BitbucketApiException
 import dev.silverhorn.fca.seamless.bitbucket.comments.api.dto.*
@@ -11,6 +12,7 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
+import java.time.Duration
 
 /**
  * Stateless HTTP client for the Bitbucket Server REST API v1.0.
@@ -45,7 +47,10 @@ class BitbucketRestClient(
     // ?? JDK HTTP client ????????????????????????????????????????????????????
 
     /** JDK 21 HttpClient shared across all requests. Thread-safe and reusable. */
-    private val http: HttpClient = HttpClient.newHttpClient()
+    private val http: HttpClient = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(10))
+        .followRedirects(HttpClient.Redirect.NORMAL)
+        .build()
 
     // ?? Base paths ?????????????????????????????????????????????????????????
 
@@ -64,14 +69,32 @@ class BitbucketRestClient(
      * @throws BitbucketApiException on non-2xx responses
      */
     fun getCurrentUser(): UserDto {
-        // The whoami endpoint returns just the user object directly, not wrapped.
-        val raw = get("$serverUrl/plugins/servlet/applinks/whoami")
-        return try {
-            mapper.readValue(raw, UserDto::class.java)
-        } catch (_: Exception) {
-            // Older Bitbucket versions may wrap it ? try the wrapper form.
-            mapper.readValue(raw, WhoAmIDto::class.java).user
+        // 1. Preferred: every authenticated REST response carries the user in "X-AUSERNAME".
+        //    This also validates the token (401 here = token really rejected).
+        val response = send(request(repoBase).GET().build())
+        checkStatus(response)
+        var raw = response.headers().firstValue("X-AUSERNAME").orElse("").trim()
+
+        // 2. Fallback: applinks whoami servlet (plain text user name). Many servers ignore
+        //    Personal Access Tokens on servlets and answer empty, hence only a fallback.
+        if (raw.isBlank()) {
+            raw = runCatching { get("$serverUrl/plugins/servlet/applinks/whoami").trim() }.getOrDefault("")
+            if (raw.startsWith("{")) {
+                return runCatching { mapper.readValue(raw, UserDto::class.java) }
+                    .getOrElse { mapper.readValue(raw, WhoAmIDto::class.java).user }
+            }
         }
+        if (raw.isBlank()) {
+            throw BitbucketApiException(
+                200,
+                listOf("Token works, but the server did not report the user name (no X-AUSERNAME header, whoami empty)")
+            )
+        }
+        // Resolve slug + display name via the users endpoint; fall back to the plain name.
+        return runCatching {
+            mapper.readValue(get("$serverUrl/rest/api/1.0/users/${URLEncoder.encode(raw, StandardCharsets.UTF_8)}"), UserDto::class.java)
+        }.getOrNull()?.takeIf { it.slug.isNotBlank() }?.let { it.copy(name = it.name.ifBlank { raw }) }
+            ?: UserDto(name = raw, slug = raw, displayName = raw)
     }
 
     /**
@@ -160,6 +183,59 @@ class BitbucketRestClient(
         delete("$repoBase/commits/$commitHash/comments/$commentId?version=$version")
     }
 
+    // ── Probes (connection test) ────────────────────────────────────────────
+
+    /** Raw repository JSON; succeeds when the token may read the repository. */
+    fun getRepositoryRaw(): String = get(repoBase)
+
+    /**
+     * Atlassian Activity Streams feed (Atom XML) for the project — only available when the
+     * Activity Streams plugin is enabled on the server.
+     */
+    fun getActivityStream(maxResults: Int = 30, filterByProject: Boolean = true, basicAuthUser: String? = null): String {
+        val filter = if (filterByProject) "&streams=" + URLEncoder.encode("key IS $projectKey", StandardCharsets.UTF_8) else ""
+        val url = "$serverUrl/plugins/servlet/streams?maxResults=$maxResults$filter"
+        val builder = request(url).setHeader("Accept", "application/atom+xml, application/xml;q=0.9, */*;q=0.1")
+        if (basicAuthUser != null) {
+            // Servlets often ignore Bearer tokens; Bitbucket accepts the token as Basic-auth password.
+            val basic = java.util.Base64.getEncoder().encodeToString("$basicAuthUser:$bearerToken".toByteArray(StandardCharsets.UTF_8))
+            builder.setHeader("Authorization", "Basic $basic")
+        }
+        return executeAndCheck(builder.GET().build())
+    }
+
+    /** Commit diff including line/file comments (`withComments=true`), without context lines. */
+    fun getCommitDiffWithComments(commitHash: String): JsonNode =
+        mapper.readTree(get("$repoBase/commits/$commitHash/diff?withComments=true&contextLines=0"))
+
+    // ── Users ───────────────────────────────────────────────────────────────
+
+    /** Users whose name, slug, display name or e-mail matches [filter] (first page only). */
+    fun searchUsers(filter: String, limit: Int = 20): List<UserDto> {
+        val url = "$serverUrl/rest/api/1.0/users?filter=${URLEncoder.encode(filter, StandardCharsets.UTF_8)}&limit=$limit"
+        val typeRef = object : TypeReference<PagedResponse<UserDto>>() {}
+        return mapper.readValue(get(url), typeRef).values
+    }
+
+    // ── Comment likes (Bitbucket "comment-likes" plugin REST API) ──────────
+
+    private fun likesUrl(commitHash: String, commentId: Long) =
+        "$serverUrl/rest/comment-likes/latest/projects/$projectKey/repos/$repoSlug/commits/$commitHash/comments/$commentId/likes"
+
+    /** Users who liked the comment. Throws [BitbucketApiException] 404 when the likes API is not available. */
+    fun getLikes(commitHash: String, commentId: Long): List<UserDto> {
+        val typeRef = object : TypeReference<PagedResponse<UserDto>>() {}
+        return fetchAllPages(likesUrl(commitHash, commentId), typeRef)
+    }
+
+    fun like(commitHash: String, commentId: Long) {
+        executeAndCheck(request(likesUrl(commitHash, commentId)).POST(HttpRequest.BodyPublishers.noBody()).build())
+    }
+
+    fun unlike(commitHash: String, commentId: Long) {
+        delete(likesUrl(commitHash, commentId))
+    }
+
     // ?? Paging helper ?????????????????????????????????????????????????????
 
     /**
@@ -179,62 +255,56 @@ class BitbucketRestClient(
         while (!isLast) {
             // Append start parameter; use & if a query string already exists, else ?.
             val separator = if (baseUrl.contains('?')) '&' else '?'
-            val url = "$baseUrl${separator}start=$start"
+            val url = "$baseUrl${separator}limit=$PAGE_LIMIT&start=$start"
             val raw = get(url)
             val page: PagedResponse<T> = mapper.readValue(raw, typeRef)
             result.addAll(page.values)
-            isLast = page.isLastPage
-            start = page.nextPageStart ?: 0
+            val next = page.nextPageStart
+            isLast = page.isLastPage || next == null || next <= start
+            if (!isLast) start = next!!
         }
 
         return result
     }
 
-    // ?? HTTP primitives ???????????????????????????????????????????????????
+    private companion object {
+        const val PAGE_LIMIT = 100
+        val REQUEST_TIMEOUT: Duration = Duration.ofSeconds(30)
+    }
+
+    private fun request(url: String): HttpRequest.Builder =
+        HttpRequest.newBuilder(URI.create(url))
+            .timeout(REQUEST_TIMEOUT)
+            .header("Authorization", "Bearer $bearerToken")
+            .header("Accept", "application/json")
+            // Bitbucket's XSRF protection rejects body-less POST/DELETE on plugin endpoints without this.
+            .header("X-Atlassian-Token", "no-check")
+
+    //?? HTTP primitives ???????????????????????????????????????????????????
 
     /**
      * Executes a GET request and returns the raw response body as a String.
      *
      * @throws BitbucketApiException if the server returns a non-2xx status code
      */
-    private fun get(url: String): String {
-        val request = HttpRequest.newBuilder(URI.create(url))
-            .header("Authorization", "Bearer $bearerToken")
-            .header("Accept", "application/json")
-            .GET()
-            .build()
-        return executeAndCheck(request)
-    }
+    private fun get(url: String): String =
+        executeAndCheck(request(url).GET().build())
 
     /**
      * Executes a POST request with a JSON body and returns the raw response body.
      *
      * @throws BitbucketApiException if the server returns a non-2xx status code
      */
-    private fun post(url: String, jsonBody: String): String {
-        val request = HttpRequest.newBuilder(URI.create(url))
-            .header("Authorization", "Bearer $bearerToken")
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
-            .build()
-        return executeAndCheck(request)
-    }
+    private fun post(url: String, jsonBody: String): String =
+        executeAndCheck(request(url).header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(jsonBody)).build())
 
     /**
      * Executes a PUT request with a JSON body and returns the raw response body.
      *
      * @throws BitbucketApiException if the server returns a non-2xx status code
      */
-    private fun put(url: String, jsonBody: String): String {
-        val request = HttpRequest.newBuilder(URI.create(url))
-            .header("Authorization", "Bearer $bearerToken")
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .PUT(HttpRequest.BodyPublishers.ofString(jsonBody))
-            .build()
-        return executeAndCheck(request)
-    }
+    private fun put(url: String, jsonBody: String): String =
+        executeAndCheck(request(url).header("Content-Type", "application/json").PUT(HttpRequest.BodyPublishers.ofString(jsonBody)).build())
 
     /**
      * Executes a DELETE request.
@@ -242,11 +312,7 @@ class BitbucketRestClient(
      * @throws BitbucketApiException if the server returns a non-2xx status code
      */
     private fun delete(url: String) {
-        val request = HttpRequest.newBuilder(URI.create(url))
-            .header("Authorization", "Bearer $bearerToken")
-            .DELETE()
-            .build()
-        executeAndCheck(request)
+        executeAndCheck(request(url).DELETE().build())
     }
 
     /**
@@ -257,12 +323,17 @@ class BitbucketRestClient(
      * `errors[].message` strings and wraps them in a [BitbucketApiException].
      */
     private fun executeAndCheck(request: HttpRequest): String {
-        val response: HttpResponse<String> =
-            http.send(request, HttpResponse.BodyHandlers.ofString())
+        val response = send(request)
+        checkStatus(response)
+        return response.body()
+    }
 
-        if (response.statusCode() in 200..299) {
-            return response.body()
-        }
+    private fun send(request: HttpRequest): HttpResponse<String> =
+        http.send(request, HttpResponse.BodyHandlers.ofString())
+
+    /** Throws [BitbucketApiException] with the server's error messages for non-2xx responses. */
+    private fun checkStatus(response: HttpResponse<String>) {
+        if (response.statusCode() in 200..299) return
 
         // Parse structured error body: { "errors": [{ "message": "..." }] }
         val messages = try {

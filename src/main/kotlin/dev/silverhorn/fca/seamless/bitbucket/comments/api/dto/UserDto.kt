@@ -12,6 +12,8 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class UserDto(
+    /** Login name (what whoami returns); can differ from [slug]. */
+    val name: String = "",
     val slug: String = "",
     val displayName: String = "",
     val emailAddress: String = ""

@@ -1,178 +1,166 @@
 package dev.silverhorn.fca.seamless.bitbucket.comments.ui.vcslog
 
-import com.intellij.openapi.progress.ProgressIndicator
-import com.intellij.openapi.progress.Task
 import com.intellij.ui.JBColor
+import com.intellij.util.ui.JBFont
+import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.intellij.vcs.log.ui.table.GraphTableModel
+import com.intellij.vcs.log.ui.table.VcsLogCellRenderer
 import com.intellij.vcs.log.ui.table.VcsLogGraphTable
 import com.intellij.vcs.log.ui.table.column.VcsLogCustomColumn
 import dev.silverhorn.fca.seamless.bitbucket.comments.domain.CommitCommentSummary
-import dev.silverhorn.fca.seamless.bitbucket.comments.platform.CommentCache
-import dev.silverhorn.fca.seamless.bitbucket.comments.platform.CommitCommentService
-import java.awt.*
+import dev.silverhorn.fca.seamless.bitbucket.comments.platform.CommentCountLoader
+import java.awt.BasicStroke
+import java.awt.Color
+import java.awt.Component
+import java.awt.Graphics
+import java.awt.Graphics2D
+import java.awt.RenderingHints
+import java.awt.geom.Path2D
 import java.awt.geom.RoundRectangle2D
-import javax.swing.JLabel
+import javax.swing.JComponent
+import javax.swing.JTable
 import javax.swing.table.TableCellRenderer
 
 /**
- * Custom column in the VCS log table that renders a badge showing:
- * - total comment count (grey-toned text, left side of badge)
- * - mention count in blue (right side of badge; hidden when 0)
+ * "Comments" column in the Git log: a speech-bubble badge with the number of Bitbucket comments
+ * on the commit, plus an accent "@n" badge when comments mention you.
  *
- * The column queries the [CommentCache]; on a cache miss it schedules a
- * background fetch and repaint once data is available.
- *
- * Registered in `plugin.xml` as `<vcs.log.custom.column>`.
+ * Values come from [CommentCountLoader]; painting never blocks. Toggle the column via the
+ * log's eye icon → "Show Columns" → "Comments".
  */
 class CommentCountColumn : VcsLogCustomColumn<CommitCommentSummary?> {
 
-    // ?? VcsLogColumn identity ?????????????????????????????????????????????
-
-    /** Stable column identifier; used by the settings persistence layer. */
     override val id: String = "sbc.commentCount"
-
-    /** Label shown in the column header and the toggle menu. */
     override val localizedName: String = "Comments"
-
-    /**
-     * Dynamic columns recalculate their value on every log refresh.
-     * Returning true ensures the badge stays up to date after cache population.
-     */
     override val isDynamic: Boolean = true
+    override val isResizable: Boolean = false
 
-    /** Shown by default so users immediately see comment activity. */
     override fun isEnabledByDefault(): Boolean = true
 
-    // ?? Data access ???????????????????????????????????????????????????????
-
-    /**
-     * Returns the [CommitCommentSummary] from the cache for the commit at [row],
-     * or null on a cache miss.
-     *
-     * A cache miss also schedules a background load; once the cache entry is
-     * written, the column repaints automatically via [isDynamic].
-     *
-     * @param model the VCS log table model providing commit metadata
-     * @param row   0-based row index in the visible table
-     */
     override fun getValue(model: GraphTableModel, row: Int): CommitCommentSummary? {
-        val metadata = runCatching { model.getCommitMetadata(row) }.getOrNull() ?: return null
-        val hash = metadata.id.asString()
-        val cached = CommentCache.instance.get(hash)
-        if (cached != null) return cached
-
-        // Kick off a background load without blocking the EDT.
-        val project = model.logData.project
-        object : Task.Backgroundable(project, "", false) {
-            override fun run(indicator: ProgressIndicator) {
-                CommitCommentService.getInstance(project).fetchAllComments(hash)
-                // isDynamic() causes the table to re-query getValue on next repaint.
-                com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater {
-                    model.fireTableRowsUpdated(row, row)
-                }
-            }
-        }.queue()
-
-        return null
+        val id = model.getId(row) ?: return null
+        val commitId = runCatching { model.logData.getCommitId(id) }.getOrNull() ?: return null
+        return CommentCountLoader.getInstance(model.logData.project).summary(commitId.hash.asString(), commitId.root)
     }
 
-    /**
-     * Stub value used while the real value is being loaded asynchronously.
-     * Returning null renders an empty cell.
-     */
     override fun getStubValue(model: GraphTableModel): CommitCommentSummary? = null
 
-    // ?? Renderer factory ??????????????????????????????????????????????????
-
-    /**
-     * Returns the [TableCellRenderer] used to paint badge cells.
-     * A new renderer per column is sufficient; the same instance handles all rows.
-     *
-     * @param table the VCS log graph table (not used directly)
-     */
-    override fun createTableCellRenderer(table: VcsLogGraphTable): TableCellRenderer =
-        CommentBadgeRenderer()
+    override fun createTableCellRenderer(table: VcsLogGraphTable): TableCellRenderer {
+        CommentCountLoader.registerTable(table)
+        return CommentBadgeRenderer()
+    }
 }
 
-/**
- * Swing [TableCellRenderer] that draws the comment count badge for a single VCS log row.
- *
- * Rendering rules:
- * - When value is null (cache miss / no comments) ? empty cell
- * - When [CommitCommentSummary.totalCount] is 0 ? empty cell
- * - Otherwise ? rounded badge with grey total + optional blue mention count
- */
-internal class CommentBadgeRenderer : JLabel(), TableCellRenderer {
+/** Paints the badge; opaque so row selection/striping looks right. */
+internal class CommentBadgeRenderer : JComponent(), TableCellRenderer, VcsLogCellRenderer {
 
-    private val roundRect = RoundRectangle2D.Float()
-    private val badgePadH = 6f
-    private val badgePadV = 2f
-    private val arcSize = 8f
+    /** Enough for "[💬 12] [@3]"; the log uses this as the column's default width. */
+    override fun getPreferredWidth(table: JTable): Int = JBUI.scale(78)
+
+
+    private var summary: CommitCommentSummary? = null
+    private var selected = false
+    private var rowBackground: Color = UIUtil.getTableBackground()
+    private var rowForeground: Color = UIUtil.getTableForeground()
 
     init {
-        isOpaque = false
+        isOpaque = true
     }
 
     override fun getTableCellRendererComponent(
-        table: javax.swing.JTable?,
-        value: Any?,
-        isSelected: Boolean,
-        hasFocus: Boolean,
-        row: Int,
-        column: Int
-    ): java.awt.Component {
+        table: JTable, value: Any?, isSelected: Boolean, hasFocus: Boolean, row: Int, column: Int
+    ): Component {
         summary = value as? CommitCommentSummary
-        background = if (isSelected) table?.selectionBackground ?: UIUtil.getTableBackground()
-        else UIUtil.getTableBackground()
+        selected = isSelected
+        // Take the colours the log uses for this row (selection, hover, striping).
+        // Let the log apply its own row styling (selection, hover, highlighters) to this component.
+        if (table is VcsLogGraphTable) {
+            background = null
+            foreground = null
+            table.applyHighlighters(this, row, column, hasFocus, isSelected)
+            rowBackground = background ?: if (isSelected) table.selectionBackground else table.background
+            rowForeground = foreground ?: if (isSelected) table.selectionForeground else UIUtil.getTableForeground()
+        } else {
+            rowBackground = if (isSelected) table.selectionBackground else table.background
+            rowForeground = if (isSelected) table.selectionForeground else UIUtil.getTableForeground()
+        }
+        toolTipText = summary?.takeIf { it.complete && it.totalCount > 0 }?.let { s ->
+            buildString {
+                append("${s.totalCount} Bitbucket comment").append(if (s.totalCount == 1) "" else "s")
+                if (s.hasMentions) append(" · ${s.mentionCount} mention").append(if (s.mentionCount == 1) "" else "s").append(" of you")
+            }
+        }
         return this
     }
 
-    @Volatile
-    private var summary: CommitCommentSummary? = null
-
     override fun paintComponent(g: Graphics) {
-        super.paintComponent(g)
+        g.color = rowBackground
+        g.fillRect(0, 0, width, height)
+
         val s = summary ?: return
-        if (s.totalCount == 0) return
+        if (!s.complete || s.totalCount == 0) return
 
-        val g2 = g as Graphics2D
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_LCD_HBGR)
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            g2.font = JBFont.small()
+            val fm = g2.fontMetrics
+            val padH = JBUI.scale(5)
+            val gap = JBUI.scale(3)
+            val bubble = JBUI.scale(10)
+            val badgeH = fm.height + JBUI.scale(2)
+            val y = (height - badgeH) / 2
+            var x = JBUI.scale(4)
 
-        val font = g2.font.deriveFont(Font.PLAIN, g2.font.size2D - 1f)
-        g2.font = font
-        val fm = g2.getFontMetrics(font)
+            // Comment count: [bubble n]
+            val countText = s.totalCount.toString()
+            val countW = padH + bubble + gap + fm.stringWidth(countText) + padH
+            g2.color = if (selected) withAlpha(rowForeground, 40) else BADGE_BG
+            g2.fill(RoundRectangle2D.Float(x.toFloat(), y.toFloat(), countW.toFloat(), badgeH.toFloat(), badgeH.toFloat(), badgeH.toFloat()))
+            val fg = if (selected) rowForeground else BADGE_FG
+            paintBubble(g2, x + padH, y + (badgeH - bubble) / 2, bubble, fg)
+            g2.color = fg
+            g2.drawString(countText, x + padH + bubble + gap, y + (badgeH - fm.height) / 2 + fm.ascent)
+            x += countW + gap
 
-        val totalText = s.totalCount.toString()
-        val mentionText = if (s.hasMentions) s.mentionCount.toString() else ""
-
-        val totalW = fm.stringWidth(totalText)
-        val mentionW = if (mentionText.isNotEmpty()) fm.stringWidth(" $mentionText") else 0
-        val textH = fm.ascent + fm.descent
-
-        val badgeW = badgePadH * 2 + totalW + mentionW
-        val badgeH = textH + badgePadV * 2
-
-        val x = badgePadH
-        val y = (height - badgeH) / 2f
-
-        // Draw pill background.
-        g2.color = UIUtil.getPanelBackground().darker()
-        roundRect.setRoundRect(x, y, badgeW, badgeH, arcSize, arcSize)
-        g2.fill(roundRect)
-
-        // Total count in default foreground.
-        g2.color = UIUtil.getLabelForeground()
-        g2.drawString(totalText, (x + badgePadH).toInt(), (y + badgePadV + fm.ascent).toInt())
-
-        // Mention count in blue.
-        if (mentionText.isNotEmpty()) {
-            g2.color = JBColor.BLUE
-            val mentionX = x + badgePadH + totalW
-            g2.drawString(" $mentionText", mentionX.toInt(), (y + badgePadV + fm.ascent).toInt())
+            // Mentions: [@n] in accent colour
+            if (s.hasMentions) {
+                val mentionText = "@${s.mentionCount}"
+                val mentionW = padH + fm.stringWidth(mentionText) + padH
+                g2.color = MENTION_BG
+                g2.fill(RoundRectangle2D.Float(x.toFloat(), y.toFloat(), mentionW.toFloat(), badgeH.toFloat(), badgeH.toFloat(), badgeH.toFloat()))
+                g2.color = Color.WHITE
+                g2.font = JBFont.small().asBold()
+                g2.drawString(mentionText, x + padH, y + (badgeH - fm.height) / 2 + fm.ascent)
+            }
+        } finally {
+            g2.dispose()
         }
     }
+
+    /** Small outlined speech bubble. */
+    private fun paintBubble(g2: Graphics2D, x: Int, y: Int, size: Int, color: Color) {
+        val w = size.toFloat()
+        val h = size * 0.78f
+        val r = size * 0.3f
+        val path = Path2D.Float().apply {
+            append(RoundRectangle2D.Float(x.toFloat(), y.toFloat(), w, h, r, r), false)
+            moveTo(x + w * 0.25f, y + h)
+            lineTo(x + w * 0.2f, y + size.toFloat())
+            lineTo(x + w * 0.5f, y + h)
+        }
+        g2.color = color
+        g2.stroke = BasicStroke(JBUI.scale(1).toFloat() * 1.2f)
+        g2.draw(path)
+    }
+
+    private fun withAlpha(c: Color, alpha: Int) = Color(c.red, c.green, c.blue, alpha)
+
+    private companion object {
+        val BADGE_BG = JBColor(Color(0xE7EAF0), Color(0x3A3D41))
+        val BADGE_FG = JBColor(Color(0x494B57), Color(0xCED0D6))
+        val MENTION_BG = JBColor(Color(0x3574F0), Color(0x3574F0))
+    }
 }
-
-

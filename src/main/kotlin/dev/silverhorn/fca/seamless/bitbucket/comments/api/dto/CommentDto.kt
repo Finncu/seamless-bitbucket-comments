@@ -29,7 +29,18 @@ data class CommentDto(
     val updatedDate: Long = 0,
     val anchor: AnchorDto? = null,
     val parent: ParentRefDto? = null,
-    val comments: List<CommentDto> = emptyList()
+    val comments: List<CommentDto> = emptyList(),
+    val permittedOperations: PermittedOperationsDto? = null
+)
+
+/**
+ * What the authenticated user may do with a comment, as decided by the server
+ * (authors may edit; authors and repository admins may delete).
+ */
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class PermittedOperationsDto(
+    val editable: Boolean = false,
+    val deletable: Boolean = false
 )
 
 /**
@@ -41,6 +52,8 @@ data class CommentDto(
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class AuthorDto(
+    /** Login name; can differ from [slug] (e.g. `John.Doe@corp` vs. `john.doe_corp`). */
+    val name: String = "",
     val slug: String = "",
     val displayName: String = "",
     val emailAddress: String? = null

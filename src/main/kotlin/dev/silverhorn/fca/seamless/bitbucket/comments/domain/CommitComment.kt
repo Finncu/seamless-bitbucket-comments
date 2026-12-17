@@ -27,8 +27,19 @@ data class CommitComment(
     val anchor: Anchor?,
     val parentId: Long?,
     val children: List<CommitComment>,
-    val containsMention: Boolean
-)
+    val containsMention: Boolean,
+    /** epoch-millisecond timestamp of the last edit; 0 when unknown */
+    val updatedDate: Long = 0,
+    /** Author login name (may differ from the slug); empty when unknown. */
+    val authorLogin: String = "",
+    /** Server-side permission (`permittedOperations.editable`); null when the server did not send it. */
+    val canEdit: Boolean? = null,
+    /** Server-side permission (`permittedOperations.deletable`); null when the server did not send it. */
+    val canDelete: Boolean? = null
+) {
+    /** True when the comment was edited after creation. */
+    val isEdited: Boolean get() = updatedDate > createdDate + 1000
+}
 
 /**
  * Value object describing the exact position of an inline comment in a diff.

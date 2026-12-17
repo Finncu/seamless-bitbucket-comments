@@ -43,7 +43,12 @@ class PluginStartupActivity : ProjectActivity {
         object : Task.Backgroundable(project, "Seamless Bitbucket Comments: Initialising", false) {
             override fun run(indicator: ProgressIndicator) {
                 resolveCurrentUser(project, settings)
-                warmCacheForVisibleCommits(project, settings)
+                if (settings.checkNewCommentsOnStartup) {
+                    // Also fills the log badge cache for the checked commits.
+                    NewCommentsChecker.getInstance(project).check(indicator, interactive = false)
+                } else {
+                    warmCacheForVisibleCommits(project, settings)
+                }
             }
         }.queue()
     }
@@ -58,27 +63,10 @@ class PluginStartupActivity : ProjectActivity {
      *
      * @param settings mutable settings state to update
      */
+    @Suppress("UNUSED_PARAMETER")
     private fun resolveCurrentUser(project: Project, settings: BitbucketSettingsState) {
-        val context = BitbucketRepoContextResolver.resolve(project, settings)
-            ?: run {
-                log.info("No Bitbucket context resolved ? cannot resolve current user")
-                return
-            }
-
-        val token = BitbucketConfigurable.loadToken(context.serverUrl) ?: run {
-            log.info("No token in credential store ? cannot resolve current user")
-            return
-        }
-        try {
-            val client = BitbucketRestClient(context.serverUrl, context.projectKey, context.repoSlug, token)
-            val user = client.getCurrentUser()
-            if (user.slug.isNotBlank()) {
-                settings.userSlug = user.slug
-                log.info("Resolved Bitbucket user slug: ${user.slug}")
-            }
-        } catch (ex: Exception) {
-            log.warn("Failed to resolve current Bitbucket user: ${ex.message}")
-        }
+        // Refresh on every start: the token (and thus the user) may have changed.
+        CommitCommentService.getInstance(project).ensureCurrentUser(force = true)
     }
 
     /**

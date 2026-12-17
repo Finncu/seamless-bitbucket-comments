@@ -27,17 +27,8 @@
          Read more: https://plugins.jetbrains.com/docs/intellij/plugin-extension-points.html -->
     <extensions defaultExtensionNs="com.intellij">
 
-        <!-- ── Application-scoped services ───────────────────────────────── -->
-
-        <!-- Persists non-sensitive settings (server URL, user slug) -->
-        <applicationService
-            serviceInterface="dev.silverhorn.fca.seamless.bitbucket.comments.platform.settings.BitbucketSettingsState"
-            serviceImplementation="dev.silverhorn.fca.seamless.bitbucket.comments.platform.settings.BitbucketSettingsState"/>
-
-        <!-- LRU cache: commitHash → CommitCommentSummary -->
-        <applicationService
-            serviceInterface="dev.silverhorn.fca.seamless.bitbucket.comments.platform.CommentCache"
-            serviceImplementation="dev.silverhorn.fca.seamless.bitbucket.comments.platform.CommentCache"/>
+        <!-- Services (BitbucketSettingsState, CommentCache, CommitCommentService) are light
+             services annotated with @Service and must NOT be registered here as well. -->
 
         <!-- Settings page under Tools → Seamless Bitbucket Comments -->
         <applicationConfigurable
@@ -50,13 +41,6 @@
         <notificationGroup
             id="SeamlessBitbucketComments"
             displayType="BALLOON"/>
-
-        <!-- ── Project-scoped services ────────────────────────────────────── -->
-
-        <!-- Central façade for commit-comment operations per project -->
-        <projectService
-            serviceInterface="dev.silverhorn.fca.seamless.bitbucket.comments.platform.CommitCommentService"
-            serviceImplementation="dev.silverhorn.fca.seamless.bitbucket.comments.platform.CommitCommentService"/>
 
         <!-- ── Startup ────────────────────────────────────────────────────── -->
 
@@ -73,8 +57,35 @@
         <!-- ── VCS Log ────────────────────────────────────────────────────── -->
 
         <!-- Adds a custom column showing comment count + mention badge -->
-        <vcs.log.custom.column
+        <vcsLogCustomColumn
             implementation="dev.silverhorn.fca.seamless.bitbucket.comments.ui.vcslog.CommentCountColumn"/>
 
     </extensions>
+
+    <actions>
+        <!-- Git log context menu -->
+        <group id="SeamlessBitbucket.VcsLogGroup">
+            <separator/>
+            <action id="SeamlessBitbucket.AddCommitComment"
+                    class="dev.silverhorn.fca.seamless.bitbucket.comments.ui.vcslog.AddCommitCommentAction"
+                    text="Add Bitbucket Comment…"
+                    description="Write a comment on the selected commit in Bitbucket"
+                    icon="AllIcons.General.Balloon"/>
+            <action id="SeamlessBitbucket.OpenCommitInBitbucket"
+                    class="dev.silverhorn.fca.seamless.bitbucket.comments.ui.vcslog.OpenCommitInBitbucketAction"
+                    text="Open Commit in Bitbucket"
+                    description="Open the selected commit in the Bitbucket web UI"
+                    icon="AllIcons.Ide.External_link_arrow"/>
+            <add-to-group group-id="Vcs.Log.ContextMenu" anchor="last"/>
+        </group>
+
+        <action id="SeamlessBitbucket.CheckNewComments"
+                class="dev.silverhorn.fca.seamless.bitbucket.comments.ui.vcslog.CheckNewCommentsAction"
+                text="Check Bitbucket for New Comments"
+                description="Check your recently pushed commits for new Bitbucket comments by others"
+                icon="AllIcons.General.Balloon">
+            <add-to-group group-id="Git.MainMenu" anchor="last"/>
+            <add-to-group group-id="Vcs.Log.Toolbar.Internal" anchor="last"/>
+        </action>
+    </actions>
 </idea-plugin>
